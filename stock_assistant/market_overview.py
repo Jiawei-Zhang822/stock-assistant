@@ -3,11 +3,12 @@ from __future__ import annotations
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
-from io import StringIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from zoneinfo import ZoneInfo
 import csv
 import json
+import xml.etree.ElementTree as ET
 
 import akshare as ak
 import pandas as pd
@@ -143,22 +144,21 @@ ASSET_CONFIGS = {
     "hsi": MarketAssetConfig("hsi", "恒生指数", "Hong Kong", "index", "akshare_hk_index_sina", "HSI"),
     "hstech": MarketAssetConfig("hstech", "恒生科技", "Hong Kong", "index", "akshare_hk_index_sina", "HSTECH"),
     "hscei": MarketAssetConfig("hscei", "恒生中国企业指数", "Hong Kong", "index", "akshare_hk_index_sina", "HSCEI"),
-    "sp500": MarketAssetConfig("sp500", "S&P 500", "United States", "index", "yfinance", "^GSPC"),
-    "nasdaq100": MarketAssetConfig("nasdaq100", "Nasdaq 100", "United States", "index", "yfinance", "^NDX"),
-    "russell2000": MarketAssetConfig("russell2000", "Russell 2000", "United States", "index", "yfinance", "^RUT"),
-    "sp500_equal_weight": MarketAssetConfig("sp500_equal_weight", "S&P 500 Equal Weight", "United States", "index", "yfinance", "^SPXEW"),
-    "vix": MarketAssetConfig("vix", "VIX", "United States", "volatility", "yfinance", "^VIX"),
-    "dxy": MarketAssetConfig("dxy", "DXY", "United States", "currency", "yfinance", "DX-Y.NYB"),
-    "oil": MarketAssetConfig("oil", "WTI原油近月期货", "United States", "commodity", "yfinance", "CL=F"),
+    "sp500": MarketAssetConfig("sp500", "S&P 500", "United States", "index", "akshare_us_index_sina", ".INX"),
+    "nasdaq100": MarketAssetConfig("nasdaq100", "Nasdaq 100", "United States", "index", "akshare_us_index_sina", ".NDX"),
+    "russell2000": MarketAssetConfig("russell2000", "Russell 2000", "United States", "index", "ftse_russell", "US2000"),
+    "vix": MarketAssetConfig("vix", "VIX", "United States", "volatility", "cboe", "VIX"),
+    "broad_dollar": MarketAssetConfig("broad_dollar", "美元广义指数", "United States", "currency", "federal_reserve", "JRXWTFB_N.B"),
+    "oil": MarketAssetConfig("oil", "WTI原油现货", "United States", "commodity", "eia", "RWTC"),
     "gold": MarketAssetConfig("gold", "黄金", "Global", "commodity", "akshare_foreign_future", "XAU"),
     "copper": MarketAssetConfig("copper", "铜", "Global", "commodity", "akshare_foreign_future", "CAD"),
-    "us10y": MarketAssetConfig("us10y", "US10Y", "United States", "yield", "fred", "DGS10"),
+    "us10y": MarketAssetConfig("us10y", "US 10Y", "United States", "yield", "us_treasury", "BC_10YEAR"),
 }
 
 MARKET_STATE_IDS = ["csi300", "hsi", "sp500", "nasdaq100"]
-CROSS_ASSET_IDS = ["us10y", "vix", "dxy", "gold", "copper", "oil"]
+CROSS_ASSET_IDS = ["us10y", "vix", "broad_dollar", "gold", "copper", "oil"]
 MARKET_STRUCTURE_GROUPS = {
-    "United States": ("sp500", ["sp500", "nasdaq100", "russell2000", "sp500_equal_weight"]),
+    "United States": ("sp500", ["sp500", "nasdaq100", "russell2000"]),
     "China": ("csi300", ["csi300", "csi500", "csi1000", "star50"]),
     "Hong Kong": ("hsi", ["hsi", "hstech", "hscei"]),
 }
@@ -208,7 +208,7 @@ def get_normalized_series(config: MarketAssetConfig, lookback_days: int = 420) -
         bars = _merge_bars([], bars)
         if not bars:
             raise ValueError("provider returned no rows")
-        freshness = _freshness_status(config.market, bars[-1].date)
+        freshness = _freshness_status(config.market, bars[-1].date, config.provider)
         series = NormalizedDailySeries(
             asset_id=config.asset_id,
             display_name=config.display_name,
@@ -337,12 +337,26 @@ def _fetch_provider_bars(config: MarketAssetConfig, lookback_days: int) -> list[
         return _fetch_cn_index(config, lookback_days)
     if config.provider == "akshare_hk_index_sina":
         return _fetch_hk_index(config, lookback_days)
+    if config.provider == "akshare_us_index_sina":
+        return _fetch_us_index_sina(config, lookback_days)
     if config.provider == "akshare_foreign_future":
         return _fetch_foreign_future(config, lookback_days)
     if config.provider == "yfinance":
         return _fetch_yfinance(config, lookback_days)
     if config.provider == "fred":
         return _fetch_fred(config, lookback_days)
+    if config.provider == "ftse_russell":
+        return _fetch_ftse_russell(config, lookback_days)
+    if config.provider == "stooq":
+        return _fetch_stooq(config, lookback_days)
+    if config.provider == "eia":
+        return _fetch_eia_wti(config, lookback_days)
+    if config.provider == "cboe":
+        return _fetch_cboe_vix(config, lookback_days)
+    if config.provider == "us_treasury":
+        return _fetch_us_treasury_10y(config, lookback_days)
+    if config.provider == "federal_reserve":
+        return _fetch_federal_reserve_h10(config, lookback_days)
     raise ValueError(f"unsupported provider: {config.provider}")
 
 
@@ -353,6 +367,11 @@ def _fetch_cn_index(config: MarketAssetConfig, lookback_days: int) -> list[Daily
 
 def _fetch_hk_index(config: MarketAssetConfig, lookback_days: int) -> list[DailyBar]:
     df = _without_output(lambda: ak.stock_hk_index_daily_sina(symbol=config.symbol))
+    return _normalize_frame(config, df.tail(lookback_days), "date", "close", "open", "high", "low", "volume")
+
+
+def _fetch_us_index_sina(config: MarketAssetConfig, lookback_days: int) -> list[DailyBar]:
+    df = _without_output(lambda: ak.index_us_stock_sina(symbol=config.symbol))
     return _normalize_frame(config, df.tail(lookback_days), "date", "close", "open", "high", "low", "volume")
 
 
@@ -387,7 +406,8 @@ def _fetch_fred(config: MarketAssetConfig, lookback_days: int) -> list[DailyBar]
     url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={config.symbol}"
     response = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
     response.raise_for_status()
-    rows = list(csv.DictReader(response.text.splitlines()))
+    text = _validated_csv_text(response, ["observation_date", config.symbol])
+    rows = list(csv.DictReader(text.splitlines()))
     bars = []
     for row in rows[-lookback_days * 2:]:
         raw_value = row.get(config.symbol)
@@ -402,6 +422,238 @@ def _fetch_fred(config: MarketAssetConfig, lookback_days: int) -> list[DailyBar]
             )
         )
     return bars[-lookback_days:]
+
+
+def _fetch_ftse_russell(config: MarketAssetConfig, lookback_days: int) -> list[DailyBar]:
+    if config.symbol != "US2000":
+        raise ValueError(f"unsupported FTSE Russell symbol: {config.symbol}")
+    historical_url, ytd_url = _ftse_russell_us2000_urls()
+    historical_bars = _fetch_ftse_russell_csv(config, historical_url)
+    ytd_bars = _fetch_ftse_russell_csv(config, ytd_url)
+    return _merge_bars(historical_bars, ytd_bars)[-lookback_days:]
+
+
+def _ftse_russell_us2000_urls() -> tuple[str, str]:
+    metadata_url = (
+        "https://www.lseg.com/content/lseg/en_us/ftse-russell/index-resources/russell-index-values/"
+        "jcr:content/root/container/page_content_region/page-content-region/section/section-fw/"
+        "data_table.russellindexvalues.json"
+    )
+    response = requests.get(metadata_url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
+    response.raise_for_status()
+    data = response.json().get("Data", [])
+    for row in data:
+        if row.get("index") == "Russell 2000®":
+            historical_url = row.get("historical_url")
+            ytd_url = row.get("ytd_url")
+            if historical_url and ytd_url:
+                return historical_url, ytd_url
+    raise ValueError("FTSE Russell metadata did not include Russell 2000 URLs")
+
+
+def _fetch_ftse_russell_csv(config: MarketAssetConfig, url: str) -> list[DailyBar]:
+    response = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
+    response.raise_for_status()
+    text = _validated_csv_text(response, ["Index_Name", "Date", "Value_Without_Dividends__USD_"])
+    rows = list(csv.DictReader(text.splitlines()))
+    bars = []
+    for row in rows:
+        raw_value = row.get("Value_Without_Dividends__USD_")
+        raw_date = row.get("Date")
+        if not raw_value or not raw_date:
+            continue
+        date_value = datetime.strptime(raw_date, "%m/%d/%Y").date().isoformat()
+        bars.append(DailyBar(config.asset_id, date_value, float(raw_value), config.provider))
+    return _merge_bars([], bars)
+
+
+def _fetch_stooq(config: MarketAssetConfig, lookback_days: int) -> list[DailyBar]:
+    url = f"https://stooq.com/q/d/l/?s={config.symbol.lower()}&i=d"
+    response = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
+    response.raise_for_status()
+    text = _validated_csv_text(response, ["Date", "Close"])
+    rows = list(csv.DictReader(text.splitlines()))
+    bars = []
+    for row in rows:
+        close = _float_or_none(row.get("Close"))
+        if close is None or not row.get("Date"):
+            continue
+        bars.append(
+            DailyBar(
+                asset_id=config.asset_id,
+                date=_date_text(row["Date"]),
+                close=close,
+                provider=config.provider,
+                open=_float_or_none(row.get("Open")),
+                high=_float_or_none(row.get("High")),
+                low=_float_or_none(row.get("Low")),
+                volume=_float_or_none(row.get("Volume")),
+            )
+        )
+    return _merge_bars([], bars)[-lookback_days:]
+
+
+def _fetch_eia_wti(config: MarketAssetConfig, lookback_days: int) -> list[DailyBar]:
+    if config.symbol != "RWTC":
+        raise ValueError(f"unsupported EIA symbol: {config.symbol}")
+    url = "https://www.eia.gov/dnav/pet/hist_xls/RWTCd.xls"
+    response = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
+    response.raise_for_status()
+    bars = _parse_eia_wti_excel(config, response.content)
+    return bars[-lookback_days:]
+
+
+def _fetch_cboe_vix(config: MarketAssetConfig, lookback_days: int) -> list[DailyBar]:
+    if config.symbol != "VIX":
+        raise ValueError(f"unsupported Cboe symbol: {config.symbol}")
+    url = "https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv"
+    response = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
+    response.raise_for_status()
+    text = _validated_csv_text(response, ["DATE", "CLOSE"])
+    rows = list(csv.DictReader(text.splitlines()))
+    bars = []
+    for row in rows:
+        close = _float_or_none(row.get("CLOSE"))
+        raw_date = row.get("DATE")
+        if close is None or not raw_date:
+            continue
+        date_value = datetime.strptime(raw_date, "%m/%d/%Y").date().isoformat()
+        bars.append(
+            DailyBar(
+                asset_id=config.asset_id,
+                date=date_value,
+                close=close,
+                provider=config.provider,
+                open=_float_or_none(row.get("OPEN")),
+                high=_float_or_none(row.get("HIGH")),
+                low=_float_or_none(row.get("LOW")),
+            )
+        )
+    return _merge_bars([], bars)[-lookback_days:]
+
+
+def _fetch_us_treasury_10y(config: MarketAssetConfig, lookback_days: int) -> list[DailyBar]:
+    if config.symbol != "BC_10YEAR":
+        raise ValueError(f"unsupported Treasury symbol: {config.symbol}")
+    current_year = datetime.now().year
+    bars: list[DailyBar] = []
+    for year in range(current_year - 2, current_year + 1):
+        url = (
+            "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/pages/xml"
+            f"?data=daily_treasury_yield_curve&field_tdr_date_value={year}"
+        )
+        response = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
+        response.raise_for_status()
+        bars = _merge_bars(bars, _parse_treasury_yield_xml(config, response.content))
+    return bars[-lookback_days:]
+
+
+def _parse_treasury_yield_xml(config: MarketAssetConfig, content: bytes) -> list[DailyBar]:
+    if not content:
+        raise ValueError("provider returned empty response")
+    if content.lstrip().startswith(b"<html") or content.lstrip().startswith(b"<!DOCTYPE html"):
+        raise ValueError("provider returned HTML instead of XML")
+    root = ET.fromstring(content)
+    namespaces = {
+        "atom": "http://www.w3.org/2005/Atom",
+        "m": "http://schemas.microsoft.com/ado/2007/08/dataservices/metadata",
+        "d": "http://schemas.microsoft.com/ado/2007/08/dataservices",
+    }
+    bars = []
+    for entry in root.findall("atom:entry", namespaces):
+        properties = entry.find("atom:content/m:properties", namespaces)
+        if properties is None:
+            continue
+        date_text = _xml_child_text(properties, "d:NEW_DATE", namespaces)
+        value_text = _xml_child_text(properties, "d:BC_10YEAR", namespaces)
+        value = _float_or_none(value_text)
+        if not date_text or value is None:
+            continue
+        bars.append(DailyBar(config.asset_id, _date_text(date_text), value, config.provider))
+    if not bars:
+        raise ValueError("Treasury XML missing 10-year tenor data")
+    return _merge_bars([], bars)
+
+
+def _fetch_federal_reserve_h10(config: MarketAssetConfig, lookback_days: int) -> list[DailyBar]:
+    if config.symbol != "JRXWTFB_N.B":
+        raise ValueError(f"unsupported Federal Reserve H.10 symbol: {config.symbol}")
+    url = (
+        "https://www.federalreserve.gov/datadownload/Output.aspx?"
+        "rel=H10&series=122e3bcb627e8e53f1bf72a1a09cfb81&lastobs=600&from=&to=&"
+        "filetype=csv&label=include&layout=seriescolumn&type=package"
+    )
+    response = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
+    response.raise_for_status()
+    return _parse_federal_reserve_h10_csv(config, response.content)[-lookback_days:]
+
+
+def _parse_federal_reserve_h10_csv(config: MarketAssetConfig, content: bytes) -> list[DailyBar]:
+    response = type("Response", (), {"content": content})()
+    text = _validated_csv_text(response, ["Series Description", "Nominal Broad Dollar Index"])
+    rows = list(csv.reader(StringIO(text)))
+    date_row_index = next((index for index, row in enumerate(rows) if row and row[0] == "Time Period"), None)
+    if date_row_index is None:
+        raise ValueError("Federal Reserve H.10 CSV missing Time Period row")
+    header = rows[0]
+    try:
+        value_col = header.index("Nominal Broad Dollar Index")
+    except ValueError as error:
+        raise ValueError("Federal Reserve H.10 CSV missing Nominal Broad Dollar Index") from error
+    bars = []
+    for row in rows[date_row_index + 1 :]:
+        if len(row) <= value_col:
+            continue
+        value = _float_or_none(row[value_col])
+        raw_date = row[0] if row else ""
+        if value is None or not raw_date:
+            continue
+        bars.append(DailyBar(config.asset_id, _date_text(raw_date), value, config.provider))
+    if not bars:
+        raise ValueError("Federal Reserve H.10 CSV had no valid broad dollar observations")
+    return _merge_bars([], bars)
+
+
+def _parse_eia_wti_excel(config: MarketAssetConfig, content: bytes) -> list[DailyBar]:
+    if not content:
+        raise ValueError("provider returned empty response")
+    if content.lstrip().startswith(b"<"):
+        raise ValueError("provider returned HTML instead of Excel")
+    sheets = pd.read_excel(BytesIO(content), sheet_name=None, header=None)
+    for frame in sheets.values():
+        parsed = _parse_eia_wti_frame(config, frame)
+        if parsed:
+            return parsed
+    raise ValueError("EIA file missing WTI daily date/value columns")
+
+
+def _parse_eia_wti_frame(config: MarketAssetConfig, frame) -> list[DailyBar]:
+    for row_index in range(len(frame)):
+        row_values = [str(value).strip() for value in frame.iloc[row_index].tolist()]
+        date_col = _first_matching_index(row_values, ["Date"])
+        value_col = _first_matching_index(row_values, ["Cushing", "WTI", "Dollars per Barrel"])
+        if date_col is None or value_col is None or date_col == value_col:
+            continue
+        bars = []
+        for _, row in frame.iloc[row_index + 1 :].iterrows():
+            raw_date = row.iloc[date_col]
+            raw_value = row.iloc[value_col]
+            price = _float_or_none(raw_value)
+            if price is None:
+                continue
+            date_value = pd.to_datetime(raw_date, errors="coerce")
+            if pd.isna(date_value):
+                continue
+            bars.append(
+                DailyBar(
+                    asset_id=config.asset_id,
+                    date=date_value.date().isoformat(),
+                    close=price,
+                    provider=config.provider,
+                )
+            )
+        return _merge_bars([], bars)
+    return []
 
 
 def _normalize_frame(
@@ -531,11 +783,13 @@ def _diff(left: float | None, right: float | None) -> float | None:
     return left - right
 
 
-def _freshness_status(market: str, latest_date: str | None) -> str:
+def _freshness_status(market: str, latest_date: str | None, provider: str = "") -> str:
     if latest_date is None:
         return "unavailable"
     expected = _expected_latest_completed_day(market)
     lag = _weekday_lag(latest_date, expected)
+    if provider in {"fred", "eia", "us_treasury", "federal_reserve"}:
+        return "fresh" if lag <= 5 else "stale"
     return "fresh" if lag <= 1 else "stale"
 
 
@@ -687,6 +941,30 @@ def _without_output(fetch_function):
         return fetch_function()
 
 
+def _validated_csv_text(response, required_columns: list[str]) -> str:
+    text = response.content.decode("utf-8-sig", errors="replace")
+    stripped = text.lstrip()
+    if not stripped:
+        raise ValueError("provider returned empty response")
+    if stripped.startswith("<"):
+        raise ValueError("provider returned HTML instead of CSV")
+    reader = csv.reader(StringIO(text))
+    header = next(reader, None)
+    if not header:
+        raise ValueError("provider returned CSV without header")
+    missing = [column for column in required_columns if column not in header]
+    if missing:
+        raise ValueError(f"provider CSV missing columns: {', '.join(missing)}")
+    return text
+
+
+def _xml_child_text(parent, path: str, namespaces: dict[str, str]) -> str | None:
+    child = parent.find(path, namespaces)
+    if child is None:
+        return None
+    return child.text
+
+
 def _date_text(value) -> str:
     return str(value)[:10]
 
@@ -694,7 +972,18 @@ def _date_text(value) -> str:
 def _float_or_none(value) -> float | None:
     if value is None or pd.isna(value):
         return None
+    if isinstance(value, str) and value.strip() in {"", ".", "ND"}:
+        return None
     return float(value)
+
+
+def _first_matching_index(values: list[str], keywords: list[str]) -> int | None:
+    lowered_keywords = [keyword.lower() for keyword in keywords]
+    for index, value in enumerate(values):
+        lowered = value.lower()
+        if all(keyword in lowered for keyword in lowered_keywords):
+            return index
+    return None
 
 
 def _short_error(error: Exception) -> str:
