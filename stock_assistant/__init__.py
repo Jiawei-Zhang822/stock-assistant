@@ -1,0 +1,1 @@
+"""Personal stock assistant package."""

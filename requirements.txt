@@ -1,0 +1,5 @@
+akshare==1.18.83
+python-dotenv
+tavily-python
+streamlit
+yfinance
