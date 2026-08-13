@@ -1,6 +1,6 @@
 # Personal Stock Research Assistant
 
-一个使用 Python、Streamlit 与多数据源搭建的个人股票研究助手原型。
+一个使用 Python、Streamlit 与多数据源搭建的个人股票研究助手原型。（已中道崩殂）
 
 > **Status: Archived / Paused**
 >
