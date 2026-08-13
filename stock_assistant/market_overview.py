@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
@@ -17,6 +18,13 @@ import requests
 
 CACHE_SCHEMA_VERSION = 1
 CACHE_PATH = Path(".cache") / "market_overview_cache_v1.json"
+LIVE_REFRESH_MAX_WORKERS = 6
+THREAD_UNSAFE_PROVIDERS = {
+    "akshare_cn_index_tx",
+    "akshare_hk_index_sina",
+    "akshare_us_index_sina",
+    "akshare_foreign_future",
+}
 
 
 @dataclass(frozen=True)
@@ -165,10 +173,63 @@ MARKET_STRUCTURE_GROUPS = {
 
 
 def get_market_overview_snapshot() -> MarketOverviewSnapshot:
-    asset_ids = _required_asset_ids()
-    series = {asset_id: get_normalized_series(ASSET_CONFIGS[asset_id]) for asset_id in asset_ids}
-    fetched_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return get_market_overview_snapshot_live()
 
+
+def get_market_overview_snapshot_live() -> MarketOverviewSnapshot:
+    asset_ids = _required_asset_ids()
+    fetched_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    cache = _load_cache()
+    series = _fetch_normalized_series_batch(asset_ids, cache, fetched_at)
+    for item in series.values():
+        if item.success and not item.note:
+            _update_cache(cache, item)
+    _save_cache(cache)
+    return _build_snapshot(series, fetched_at)
+
+
+def get_market_overview_snapshot_from_cache() -> MarketOverviewSnapshot:
+    asset_ids = _required_asset_ids()
+    cache = _load_cache()
+    fetched_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    series = {}
+    cached_count = 0
+    for asset_id in asset_ids:
+        config = ASSET_CONFIGS[asset_id]
+        cached = _series_from_cache_for_display(config, cache, fetched_at)
+        if cached is None:
+            series[asset_id] = NormalizedDailySeries(
+                asset_id=config.asset_id,
+                display_name=config.display_name,
+                market=config.market,
+                category=config.category,
+                provider=config.provider,
+                frequency=config.frequency,
+                latest_observation_date=None,
+                fetched_at=fetched_at,
+                freshness_status="unavailable",
+                bars=[],
+                success=False,
+                note="本地缓存缺失",
+            )
+        else:
+            cached_count += 1
+            series[asset_id] = cached
+
+    if cached_count == 0:
+        raise ValueError("market overview persistent cache is empty")
+
+    return _build_snapshot(series, fetched_at)
+
+
+def get_market_overview_snapshot_cache_first() -> MarketOverviewSnapshot:
+    try:
+        return get_market_overview_snapshot_from_cache()
+    except Exception:
+        return get_market_overview_snapshot_live()
+
+
+def _build_snapshot(series: dict[str, NormalizedDailySeries], fetched_at: str) -> MarketOverviewSnapshot:
     market_state = [
         MarketStateItem(asset_id, ASSET_CONFIGS[asset_id].display_name, calculate_return_metrics(series[asset_id]))
         for asset_id in MARKET_STATE_IDS
@@ -203,6 +264,19 @@ def get_market_overview_snapshot() -> MarketOverviewSnapshot:
 def get_normalized_series(config: MarketAssetConfig, lookback_days: int = 420) -> NormalizedDailySeries:
     fetched_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     cache = _load_cache()
+    series = _fetch_normalized_series(config, cache, fetched_at, lookback_days)
+    if series.success and not series.note:
+        _update_cache(cache, series)
+        _save_cache(cache)
+    return series
+
+
+def _fetch_normalized_series(
+    config: MarketAssetConfig,
+    cache: dict,
+    fetched_at: str,
+    lookback_days: int = 420,
+) -> NormalizedDailySeries:
     try:
         bars = _fetch_provider_bars(config, lookback_days)
         bars = _merge_bars([], bars)
@@ -222,8 +296,6 @@ def get_normalized_series(config: MarketAssetConfig, lookback_days: int = 420) -
             bars=bars,
             success=True,
         )
-        _update_cache(cache, series)
-        _save_cache(cache)
         return series
     except Exception as error:
         cached = _series_from_cache(config, cache, fetched_at, str(error))
@@ -243,6 +315,47 @@ def get_normalized_series(config: MarketAssetConfig, lookback_days: int = 420) -
             success=False,
             note=_short_error(error),
         )
+
+
+def _fetch_normalized_series_batch(
+    asset_ids: list[str],
+    cache: dict,
+    fetched_at: str,
+    lookback_days: int = 420,
+) -> dict[str, NormalizedDailySeries]:
+    series: dict[str, NormalizedDailySeries] = {}
+    fetch_ids = []
+    for asset_id in asset_ids:
+        config = ASSET_CONFIGS[asset_id]
+        cached = _series_from_cache_for_display(config, cache, fetched_at)
+        if cached is not None and cached.freshness_status == "fresh":
+            series[asset_id] = cached
+        else:
+            fetch_ids.append(asset_id)
+
+    serial_ids = [
+        asset_id
+        for asset_id in fetch_ids
+        if ASSET_CONFIGS[asset_id].provider in THREAD_UNSAFE_PROVIDERS
+    ]
+    parallel_ids = [asset_id for asset_id in fetch_ids if asset_id not in serial_ids]
+
+    for asset_id in serial_ids:
+        series[asset_id] = _fetch_normalized_series(ASSET_CONFIGS[asset_id], cache, fetched_at, lookback_days)
+
+    if parallel_ids:
+        max_workers = min(LIVE_REFRESH_MAX_WORKERS, len(parallel_ids))
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = {
+                executor.submit(_fetch_normalized_series, ASSET_CONFIGS[asset_id], cache, fetched_at, lookback_days): asset_id
+                for asset_id in parallel_ids
+            }
+            for future in as_completed(futures):
+                asset_id = futures[future]
+                series[asset_id] = future.result()
+
+    return {asset_id: series[asset_id] for asset_id in asset_ids}
+
 
 
 def calculate_return_metrics(series: NormalizedDailySeries) -> ReturnMetrics:
@@ -915,6 +1028,46 @@ def _series_from_cache(
         bars=bars,
         success=True,
         note=f"provider 获取失败，使用本地缓存；原因: {_short_error_text(error)}",
+    )
+
+
+def _series_from_cache_for_display(
+    config: MarketAssetConfig,
+    cache: dict,
+    fetched_at: str,
+) -> NormalizedDailySeries | None:
+    record = cache.get("series", {}).get(config.asset_id)
+    if not record:
+        return None
+    bars = [
+        DailyBar(
+            asset_id=config.asset_id,
+            date=item["date"],
+            close=float(item["close"]),
+            provider=config.provider,
+            open=item.get("open"),
+            high=item.get("high"),
+            low=item.get("low"),
+            volume=item.get("volume"),
+        )
+        for item in record.get("bars", [])
+    ]
+    if not bars:
+        return None
+    freshness = _freshness_status(config.market, bars[-1].date, config.provider)
+    return NormalizedDailySeries(
+        asset_id=config.asset_id,
+        display_name=config.display_name,
+        market=config.market,
+        category=config.category,
+        provider=config.provider,
+        frequency=config.frequency,
+        latest_observation_date=bars[-1].date,
+        fetched_at=fetched_at,
+        freshness_status=freshness,
+        bars=bars,
+        success=True,
+        note="使用本地缓存",
     )
 
 

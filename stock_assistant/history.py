@@ -1,13 +1,18 @@
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from io import StringIO
+import json
+from pathlib import Path
 
 import akshare as ak
 import requests
 
 from stock_assistant.data_source_status import record_failure, record_success, should_skip
 
+
+CACHE_SCHEMA_VERSION = 1
+HISTORY_CACHE_PATH = Path(".cache") / "history_cache_v1.json"
 
 COL_DATE = "\u65e5\u671f"
 COL_CODE = "\u80a1\u7968\u4ee3\u7801"
@@ -73,12 +78,17 @@ class MarketSignals:
 
 def get_a_stock_history(ticker: str, trading_days: int = 120) -> HistoricalData:
     normalized_ticker = ticker.strip()
+    cached = _history_from_cache(normalized_ticker, trading_days)
+    if cached is not None:
+        return cached
+
     errors = []
 
     if not should_skip("tencent_history"):
         try:
             history_data = _get_history_from_tencent(normalized_ticker, trading_days)
             record_success("tencent_history")
+            _update_history_cache(normalized_ticker, history_data)
             return history_data
         except Exception as error:
             record_failure("tencent_history", error)
@@ -88,6 +98,7 @@ def get_a_stock_history(ticker: str, trading_days: int = 120) -> HistoricalData:
         try:
             history_data = _get_history_from_eastmoney(normalized_ticker, trading_days)
             record_success("eastmoney_history")
+            _update_history_cache(normalized_ticker, history_data)
             return history_data
         except Exception as error:
             record_failure("eastmoney_history", error)
@@ -381,6 +392,111 @@ def _to_prefixed_a_stock_code(ticker: str) -> str:
 
 def _date_text(value) -> str:
     return str(value)[:10]
+
+
+def _history_from_cache(ticker: str, trading_days: int) -> HistoricalData | None:
+    cache = _load_history_cache()
+    record = cache.get("history", {}).get(ticker)
+    if not record:
+        return None
+    bars = [_bar_from_cache_item(item) for item in record.get("bars", [])]
+    if len(bars) < trading_days:
+        return None
+    latest_date = bars[-1].date
+    expected_date = _expected_latest_a_share_history_date()
+    if _weekday_lag(latest_date, expected_date) > 1:
+        return None
+    return HistoricalData(
+        bars=bars[-trading_days:],
+        data_source=record.get("data_source", ""),
+        note="使用本地历史行情缓存",
+        raw_fields=record.get("raw_fields", []),
+    )
+
+
+def _update_history_cache(ticker: str, history_data: HistoricalData) -> None:
+    cache = _load_history_cache()
+    cache.setdefault("history", {})[ticker] = {
+        "ticker": ticker,
+        "data_source": history_data.data_source,
+        "raw_fields": history_data.raw_fields,
+        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "bars": [_bar_to_cache_item(bar) for bar in history_data.bars],
+    }
+    _save_history_cache(cache)
+
+
+def _load_history_cache() -> dict:
+    if not HISTORY_CACHE_PATH.exists():
+        return {"schema_version": CACHE_SCHEMA_VERSION, "history": {}}
+    try:
+        data = json.loads(HISTORY_CACHE_PATH.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return {"schema_version": CACHE_SCHEMA_VERSION, "history": {}}
+    if data.get("schema_version") != CACHE_SCHEMA_VERSION:
+        return {"schema_version": CACHE_SCHEMA_VERSION, "history": {}}
+    data.setdefault("history", {})
+    return data
+
+
+def _save_history_cache(cache: dict) -> None:
+    HISTORY_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    HISTORY_CACHE_PATH.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _bar_to_cache_item(bar: HistoricalBar) -> dict:
+    return {
+        "date": bar.date,
+        "open": bar.open,
+        "high": bar.high,
+        "low": bar.low,
+        "close": bar.close,
+        "volume_shares": bar.volume_shares,
+        "turnover_cny": bar.turnover_cny,
+        "turnover_rate_pct": bar.turnover_rate_pct,
+    }
+
+
+def _bar_from_cache_item(item: dict) -> HistoricalBar:
+    return HistoricalBar(
+        date=item["date"],
+        open=float(item["open"]),
+        high=float(item["high"]),
+        low=float(item["low"]),
+        close=float(item["close"]),
+        volume_shares=float(item["volume_shares"]),
+        turnover_cny=_optional_float(item.get("turnover_cny")),
+        turnover_rate_pct=_optional_float(item.get("turnover_rate_pct")),
+    )
+
+
+def _optional_float(value) -> float | None:
+    if value is None:
+        return None
+    return float(value)
+
+
+def _expected_latest_a_share_history_date() -> str:
+    candidate = datetime.now().date()
+    if datetime.now().time() < time(15, 30):
+        candidate -= timedelta(days=1)
+    while candidate.weekday() >= 5:
+        candidate -= timedelta(days=1)
+    return candidate.isoformat()
+
+
+def _weekday_lag(latest_date: str, expected_date: str) -> int:
+    latest = datetime.strptime(latest_date, "%Y-%m-%d").date()
+    expected = datetime.strptime(expected_date, "%Y-%m-%d").date()
+    if latest >= expected:
+        return 0
+    lag = 0
+    day = latest
+    while day < expected:
+        day += timedelta(days=1)
+        if day.weekday() < 5:
+            lag += 1
+    return lag
 
 
 def _describe_error(error: Exception) -> str:

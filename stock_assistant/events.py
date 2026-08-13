@@ -271,6 +271,37 @@ def fetch_recent_important_events(
     )
 
 
+def fetch_recent_important_events_cache_first(
+    core_ticker: str = "601899",
+    days: int = 30,
+    limit: int = 3,
+    profile=None,
+) -> EventFetchResult:
+    global LAST_EVENT_PIPELINE_AUDIT
+    LAST_EVENT_PIPELINE_AUDIT = []
+    cutoff_date = datetime.now() - timedelta(days=days)
+    cached_events = _load_cached_events(cutoff_date, profile)
+    cached_events = _filter_events_by_relevance(cached_events, profile)
+    cached_events = _dedupe_events(cached_events)
+    cached_events.sort(key=_event_sort_key, reverse=True)
+    final_events = cached_events[:limit]
+    if final_events:
+        _mark_final_event_audit(final_events, cached_events)
+        return EventFetchResult(
+            events=final_events,
+            source_statuses=[
+                EventSourceStatus("本地已验证事件缓存", True, f"使用 {len(final_events)} 条已验证事件缓存")
+            ],
+        )
+
+    return fetch_recent_important_events(
+        core_ticker=core_ticker,
+        days=days,
+        limit=limit,
+        profile=profile,
+    )
+
+
 def _event_sort_key(event: Event) -> tuple[int, int, str]:
     return (
         _relevance_priority(event.relevance_level),

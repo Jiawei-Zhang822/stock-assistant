@@ -362,6 +362,76 @@ class MarketOverviewCalculationTests(unittest.TestCase):
         self.assertEqual(series.freshness_status, "stale")
         self.assertIn("provider", series.note)
 
+    def test_snapshot_from_cache_does_not_fetch_provider(self):
+        config = mo.MarketAssetConfig("good", "Good", "Test", "index", "test", "GOOD")
+        original_configs = mo.ASSET_CONFIGS
+        original_state = mo.MARKET_STATE_IDS
+        original_cross = mo.CROSS_ASSET_IDS
+        original_groups = mo.MARKET_STRUCTURE_GROUPS
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            original_cache = mo.CACHE_PATH
+            mo.CACHE_PATH = Path(tmpdir) / "cache.json"
+            cache = {
+                "schema_version": mo.CACHE_SCHEMA_VERSION,
+                "series": {
+                    "good": {
+                        "bars": [{"date": "2026-01-30", "close": 100.0}],
+                    }
+                },
+            }
+            mo.CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            mo.CACHE_PATH.write_text(mo.json.dumps(cache), encoding="utf-8")
+            try:
+                mo.ASSET_CONFIGS = {"good": config}
+                mo.MARKET_STATE_IDS = ["good"]
+                mo.CROSS_ASSET_IDS = []
+                mo.MARKET_STRUCTURE_GROUPS = {"Test": ("good", ["good"])}
+                with patch("stock_assistant.market_overview._fetch_provider_bars") as fetch:
+                    snapshot = mo.get_market_overview_snapshot_from_cache()
+            finally:
+                mo.CACHE_PATH = original_cache
+                mo.ASSET_CONFIGS = original_configs
+                mo.MARKET_STATE_IDS = original_state
+                mo.CROSS_ASSET_IDS = original_cross
+                mo.MARKET_STRUCTURE_GROUPS = original_groups
+
+        fetch.assert_not_called()
+        self.assertTrue(snapshot.series["good"].success)
+        self.assertEqual(snapshot.series["good"].latest_observation_date, "2026-01-30")
+        self.assertEqual(snapshot.series["good"].note, "使用本地缓存")
+
+    def test_cache_first_falls_back_to_live_when_cache_missing(self):
+        config = mo.MarketAssetConfig("good", "Good", "Test", "index", "test", "GOOD")
+        original_configs = mo.ASSET_CONFIGS
+        original_state = mo.MARKET_STATE_IDS
+        original_cross = mo.CROSS_ASSET_IDS
+        original_groups = mo.MARKET_STRUCTURE_GROUPS
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            original_cache = mo.CACHE_PATH
+            mo.CACHE_PATH = Path(tmpdir) / "cache.json"
+            try:
+                mo.ASSET_CONFIGS = {"good": config}
+                mo.MARKET_STATE_IDS = ["good"]
+                mo.CROSS_ASSET_IDS = []
+                mo.MARKET_STRUCTURE_GROUPS = {"Test": ("good", ["good"])}
+                with patch(
+                    "stock_assistant.market_overview._fetch_provider_bars",
+                    return_value=[mo.DailyBar("good", "2026-01-30", 100.0, "test")],
+                ) as fetch:
+                    snapshot = mo.get_market_overview_snapshot_cache_first()
+            finally:
+                mo.CACHE_PATH = original_cache
+                mo.ASSET_CONFIGS = original_configs
+                mo.MARKET_STATE_IDS = original_state
+                mo.CROSS_ASSET_IDS = original_cross
+                mo.MARKET_STRUCTURE_GROUPS = original_groups
+
+        fetch.assert_called_once()
+        self.assertTrue(snapshot.series["good"].success)
+        self.assertEqual(snapshot.series["good"].latest_observation_date, "2026-01-30")
+
     def test_wti_cache_fallback_is_stale(self):
         config = mo.ASSET_CONFIGS["oil"]
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -391,12 +461,10 @@ class MarketOverviewCalculationTests(unittest.TestCase):
         original_state = mo.MARKET_STATE_IDS
         original_cross = mo.CROSS_ASSET_IDS
         original_groups = mo.MARKET_STRUCTURE_GROUPS
-        original_get = mo.get_normalized_series
-
         good_config = mo.MarketAssetConfig("good", "Good", "Test", "index", "test", "GOOD")
         bad_config = mo.MarketAssetConfig("bad", "Bad", "Test", "index", "bad_provider", "BAD")
 
-        def fake_get(config):
+        def fake_fetch(config, cache, fetched_at, lookback_days=420):
             if config.asset_id == "bad":
                 return mo.NormalizedDailySeries(
                     asset_id="bad",
@@ -426,19 +494,22 @@ class MarketOverviewCalculationTests(unittest.TestCase):
                 success=True,
             )
 
-        try:
-            mo.ASSET_CONFIGS = {"good": good_config, "bad": bad_config}
-            mo.MARKET_STATE_IDS = ["good", "bad"]
-            mo.CROSS_ASSET_IDS = []
-            mo.MARKET_STRUCTURE_GROUPS = {"Test": ("good", ["good", "bad"])}
-            mo.get_normalized_series = fake_get
-            snapshot = mo.get_market_overview_snapshot()
-        finally:
-            mo.ASSET_CONFIGS = original_configs
-            mo.MARKET_STATE_IDS = original_state
-            mo.CROSS_ASSET_IDS = original_cross
-            mo.MARKET_STRUCTURE_GROUPS = original_groups
-            mo.get_normalized_series = original_get
+        with tempfile.TemporaryDirectory() as tmpdir:
+            original_cache = mo.CACHE_PATH
+            mo.CACHE_PATH = Path(tmpdir) / "cache.json"
+            try:
+                mo.ASSET_CONFIGS = {"good": good_config, "bad": bad_config}
+                mo.MARKET_STATE_IDS = ["good", "bad"]
+                mo.CROSS_ASSET_IDS = []
+                mo.MARKET_STRUCTURE_GROUPS = {"Test": ("good", ["good", "bad"])}
+                with patch("stock_assistant.market_overview._fetch_normalized_series", side_effect=fake_fetch):
+                    snapshot = mo.get_market_overview_snapshot()
+            finally:
+                mo.CACHE_PATH = original_cache
+                mo.ASSET_CONFIGS = original_configs
+                mo.MARKET_STATE_IDS = original_state
+                mo.CROSS_ASSET_IDS = original_cross
+                mo.MARKET_STRUCTURE_GROUPS = original_groups
 
         self.assertEqual(len(snapshot.market_state), 2)
         self.assertTrue(snapshot.series["good"].success)
@@ -446,9 +517,7 @@ class MarketOverviewCalculationTests(unittest.TestCase):
         self.assertEqual(snapshot.data_status, "partial")
 
     def test_russell_failure_does_not_block_snapshot(self):
-        original_get = mo.get_normalized_series
-
-        def fake_get(config):
+        def fake_fetch(config, cache, fetched_at, lookback_days=420):
             if config.asset_id == "russell2000":
                 return mo.NormalizedDailySeries(
                     asset_id=config.asset_id,
@@ -478,15 +547,107 @@ class MarketOverviewCalculationTests(unittest.TestCase):
                 success=True,
             )
 
-        try:
-            mo.get_normalized_series = fake_get
-            snapshot = mo.get_market_overview_snapshot()
-        finally:
-            mo.get_normalized_series = original_get
+        with tempfile.TemporaryDirectory() as tmpdir:
+            original_cache = mo.CACHE_PATH
+            mo.CACHE_PATH = Path(tmpdir) / "cache.json"
+            try:
+                with patch("stock_assistant.market_overview._fetch_normalized_series", side_effect=fake_fetch):
+                    snapshot = mo.get_market_overview_snapshot()
+            finally:
+                mo.CACHE_PATH = original_cache
 
         self.assertIn("russell2000", snapshot.series)
         self.assertFalse(snapshot.series["russell2000"].success)
         self.assertEqual(snapshot.data_status, "partial")
+
+    def test_live_snapshot_fetches_each_required_series_once(self):
+        original_configs = mo.ASSET_CONFIGS
+        original_state = mo.MARKET_STATE_IDS
+        original_cross = mo.CROSS_ASSET_IDS
+        original_groups = mo.MARKET_STRUCTURE_GROUPS
+
+        first = mo.MarketAssetConfig("first", "First", "Test", "index", "test", "FIRST")
+        second = mo.MarketAssetConfig("second", "Second", "Test", "index", "test", "SECOND")
+        calls = []
+
+        def fake_fetch(config, cache, fetched_at, lookback_days=420):
+            calls.append(config.asset_id)
+            return mo.NormalizedDailySeries(
+                asset_id=config.asset_id,
+                display_name=config.display_name,
+                market=config.market,
+                category=config.category,
+                provider=config.provider,
+                frequency=config.frequency,
+                latest_observation_date="2026-01-30",
+                fetched_at=fetched_at,
+                freshness_status="fresh",
+                bars=make_bars(asset_id=config.asset_id, count=80),
+                success=True,
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            original_cache = mo.CACHE_PATH
+            mo.CACHE_PATH = Path(tmpdir) / "cache.json"
+            try:
+                mo.ASSET_CONFIGS = {"first": first, "second": second}
+                mo.MARKET_STATE_IDS = ["first"]
+                mo.CROSS_ASSET_IDS = ["first", "second"]
+                mo.MARKET_STRUCTURE_GROUPS = {"Test": ("first", ["first", "second"])}
+                with patch("stock_assistant.market_overview._fetch_normalized_series", side_effect=fake_fetch):
+                    snapshot = mo.get_market_overview_snapshot_live()
+            finally:
+                mo.CACHE_PATH = original_cache
+                mo.ASSET_CONFIGS = original_configs
+                mo.MARKET_STATE_IDS = original_state
+                mo.CROSS_ASSET_IDS = original_cross
+                mo.MARKET_STRUCTURE_GROUPS = original_groups
+
+        self.assertEqual(sorted(calls), ["first", "second"])
+        self.assertEqual(set(snapshot.series), {"first", "second"})
+
+    def test_live_snapshot_writes_cache_once_after_batch_fetch(self):
+        config = mo.MarketAssetConfig("good", "Good", "Test", "index", "test", "GOOD")
+        original_configs = mo.ASSET_CONFIGS
+        original_state = mo.MARKET_STATE_IDS
+        original_cross = mo.CROSS_ASSET_IDS
+        original_groups = mo.MARKET_STRUCTURE_GROUPS
+
+        def fake_fetch(config, cache, fetched_at, lookback_days=420):
+            return mo.NormalizedDailySeries(
+                asset_id=config.asset_id,
+                display_name=config.display_name,
+                market=config.market,
+                category=config.category,
+                provider=config.provider,
+                frequency=config.frequency,
+                latest_observation_date="2026-01-30",
+                fetched_at=fetched_at,
+                freshness_status="fresh",
+                bars=[mo.DailyBar(config.asset_id, "2026-01-30", 100.0, "test")],
+                success=True,
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            original_cache = mo.CACHE_PATH
+            mo.CACHE_PATH = Path(tmpdir) / "cache.json"
+            try:
+                mo.ASSET_CONFIGS = {"good": config}
+                mo.MARKET_STATE_IDS = ["good"]
+                mo.CROSS_ASSET_IDS = []
+                mo.MARKET_STRUCTURE_GROUPS = {"Test": ("good", ["good"])}
+                with patch("stock_assistant.market_overview._fetch_normalized_series", side_effect=fake_fetch):
+                    with patch("stock_assistant.market_overview._save_cache") as save_cache:
+                        snapshot = mo.get_market_overview_snapshot_live()
+            finally:
+                mo.CACHE_PATH = original_cache
+                mo.ASSET_CONFIGS = original_configs
+                mo.MARKET_STATE_IDS = original_state
+                mo.CROSS_ASSET_IDS = original_cross
+                mo.MARKET_STRUCTURE_GROUPS = original_groups
+
+        save_cache.assert_called_once()
+        self.assertTrue(snapshot.series["good"].success)
 
 
 if __name__ == "__main__":

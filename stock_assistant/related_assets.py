@@ -1,4 +1,5 @@
 from contextlib import redirect_stderr, redirect_stdout
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime
 from io import StringIO
@@ -9,6 +10,10 @@ import requests
 from stock_assistant.history import HistoricalData, calculate_market_signals
 from stock_assistant.market_data import MarketQuote, get_a_stock_quote
 from stock_assistant.market_status import get_a_share_market_status
+from stock_assistant import market_overview
+
+
+RELATED_ASSET_MAX_WORKERS = 4
 
 
 @dataclass
@@ -54,43 +59,62 @@ def get_related_asset_performances(
             core_ticker = core_quote.ticker.replace("sh", "").replace("sz", "")
         configs = get_analysis_profile(core_ticker).related_assets
 
-    results = []
+    results_by_key = {}
+    pending_configs = []
 
     for config in configs:
+        if config.asset_type != "a_stock":
+            pending_configs.append(config)
+            continue
         try:
-            if config.asset_type == "a_stock":
-                result = _a_stock_performance(config, core_quote, core_history)
-            elif config.asset_type == "hk_stock":
-                result = _hk_stock_performance(config)
-            elif config.asset_type == "foreign_future":
-                result = _foreign_future_performance(config)
-            elif config.asset_type == "cn_index":
-                result = _cn_index_performance(config)
-            else:
-                raise ValueError(f"暂不支持的相关资产类型: {config.asset_type}")
+            result = _a_stock_performance(config, core_quote, core_history)
         except Exception as error:
-            result = RelatedAssetPerformance(
-                key=config.key,
-                name=config.name,
-                symbol=config.symbol,
-                latest_price=None,
-                quote_unit=config.quote_unit,
-                currency=config.currency,
-                one_day_return_pct=None,
-                five_day_return_pct=None,
-                twenty_day_return_pct=None,
-                data_source="获取失败",
-                data_status="失败",
-                data_timestamp="暂无可靠数据",
-                return_end_date="暂无可靠数据",
-                is_intraday=False,
-                returns_complete=False,
-                note=str(error),
-            )
+            result = _failed_related_asset(config, error)
 
-        results.append(result)
+        results_by_key[config.key] = result
 
-    return results
+    if pending_configs:
+        with ThreadPoolExecutor(max_workers=min(RELATED_ASSET_MAX_WORKERS, len(pending_configs))) as executor:
+            futures = {executor.submit(_related_asset_performance, config): config for config in pending_configs}
+            for future in as_completed(futures):
+                config = futures[future]
+                try:
+                    results_by_key[config.key] = future.result()
+                except Exception as error:
+                    results_by_key[config.key] = _failed_related_asset(config, error)
+
+    return [results_by_key[config.key] for config in configs]
+
+
+def _related_asset_performance(config: RelatedAssetConfig) -> RelatedAssetPerformance:
+    if config.asset_type == "hk_stock":
+        return _hk_stock_performance(config)
+    if config.asset_type == "foreign_future":
+        return _foreign_future_performance(config)
+    if config.asset_type == "cn_index":
+        return _cn_index_performance(config)
+    raise ValueError(f"暂不支持的相关资产类型: {config.asset_type}")
+
+
+def _failed_related_asset(config: RelatedAssetConfig, error: Exception) -> RelatedAssetPerformance:
+    return RelatedAssetPerformance(
+        key=config.key,
+        name=config.name,
+        symbol=config.symbol,
+        latest_price=None,
+        quote_unit=config.quote_unit,
+        currency=config.currency,
+        one_day_return_pct=None,
+        five_day_return_pct=None,
+        twenty_day_return_pct=None,
+        data_source="获取失败",
+        data_status="失败",
+        data_timestamp="暂无可靠数据",
+        return_end_date="暂无可靠数据",
+        is_intraday=False,
+        returns_complete=False,
+        note=str(error),
+    )
 
 
 def _a_stock_performance(
@@ -183,6 +207,10 @@ def _foreign_future_performance(config: RelatedAssetConfig) -> RelatedAssetPerfo
 
 
 def _cn_index_performance(config: RelatedAssetConfig) -> RelatedAssetPerformance:
+    cached_result = _cn_index_performance_from_market_overview_cache(config)
+    if cached_result is not None:
+        return cached_result
+
     history = _without_system_proxy(lambda: ak.stock_zh_index_daily_tx(symbol=config.symbol))
 
     if history.empty:
@@ -208,6 +236,51 @@ def _cn_index_performance(config: RelatedAssetConfig) -> RelatedAssetPerformance
         return_end_date=end_date,
         is_intraday=False,
         returns_complete=True,
+    )
+
+
+def _cn_index_performance_from_market_overview_cache(config: RelatedAssetConfig) -> RelatedAssetPerformance | None:
+    overview_config = next(
+        (
+            item
+            for item in market_overview.ASSET_CONFIGS.values()
+            if item.provider == "akshare_cn_index_tx" and item.symbol == config.symbol
+        ),
+        None,
+    )
+    if overview_config is None:
+        return None
+
+    cache = market_overview._load_cache()
+    series = market_overview._series_from_cache_for_display(
+        overview_config,
+        cache,
+        datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    )
+    if series is None or not series.success or len(series.bars) < 21:
+        return None
+
+    recent_history = series.bars[-21:]
+    latest_price = float(recent_history[-1].close)
+    end_date = recent_history[-1].date
+
+    return RelatedAssetPerformance(
+        key=config.key,
+        name=config.name,
+        symbol=config.symbol,
+        latest_price=latest_price,
+        quote_unit=config.quote_unit,
+        currency=config.currency,
+        one_day_return_pct=_pct_change(latest_price, float(recent_history[-2].close)),
+        five_day_return_pct=_pct_change(latest_price, float(recent_history[-5].close)),
+        twenty_day_return_pct=_pct_change(latest_price, float(recent_history[0].close)),
+        data_source=f"Market Overview 本地缓存（{series.provider}）",
+        data_status=_close_status(end_date),
+        data_timestamp=end_date,
+        return_end_date=end_date,
+        is_intraday=False,
+        returns_complete=True,
+        note="",
     )
 
 
